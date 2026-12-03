@@ -3,7 +3,11 @@
 // (invoice approved, quote sent, etc.), consumed by the frontend bell.
 package notifications
 
-import "time"
+import (
+	"time"
+
+	"stonesuite-notify/deliveries"
+)
 
 // Notification is one row of a recipient's feed. The row is always
 // created regardless of the recipient's in-app preference — VisibleInApp
@@ -53,7 +57,14 @@ type CreateInput struct {
 	// accessible_resources filter shows it to the sender; empty falls back to
 	// Resource.
 	StatusResource string `json:"statusResource,omitempty"`
-	VisibleInApp    bool   `json:"visibleInApp"`
+	VisibleInApp   bool   `json:"visibleInApp"`
+	// IdempotencyKey, when set, makes creation idempotent per (tenant, key):
+	// a replay returns the original row instead of inserting another.
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	// Attachment and Deliveries are saved in the same transaction as the
+	// notification: either all of it exists or none of it does.
+	Attachment *AttachmentInput    `json:"-"`
+	Deliveries []deliveries.Queued `json:"-"`
 }
 
 // AttachmentInput is the optional per-notification content only the email

@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"stonesuite-notify/deliveries"
 )
 
 // ErrNotFound is returned when a notification lookup matches no row for the
@@ -18,7 +20,11 @@ var ErrNotFound = errors.New("notification not found")
 // Store is the persistence boundary for notifications. Handlers depend on
 // this interface (not *PGStore) so they can be tested with a fake store.
 type Store interface {
-	Create(ctx context.Context, in CreateInput) (*Notification, error)
+	// CreateIdempotent saves a notification with its attachment and queued
+	// deliveries, all or nothing. When in.IdempotencyKey is set and a row with
+	// the same (tenant, key) exists, it returns that row with created=false and
+	// writes nothing.
+	CreateIdempotent(ctx context.Context, in CreateInput) (n *Notification, created bool, err error)
 	// Get loads a single notification by id, scoped to tenant only (not
 	// recipient) — used by the delivery workers to read title/body/link/
 	// recipient_email fresh at send time via notification_id.
@@ -39,11 +45,6 @@ type Store interface {
 	// so resource-restricted rows are never marked read without the
 	// recipient having actually been able to see them.
 	MarkAllRead(ctx context.Context, tenantID, recipientUserID string, allowedResources []string) error
-	// SaveAttachment persists the attachments (files, custom body, header
-	// options) for a notification's email delivery. Called at most once per
-	// notification, from controllers.Handler.Create, only when email delivery
-	// was actually requested for that recipient.
-	SaveAttachment(ctx context.Context, notificationID string, a AttachmentInput) error
 	// GetAttachment loads a notification's attachment, if any. Returns
 	// (nil, nil) — not an error — when the notification has none, since
 	// the overwhelming majority of notifications never do.
@@ -82,32 +83,79 @@ func scanNotification(row pgx.Row) (*Notification, error) {
 	return &n, nil
 }
 
-// Create inserts one notification row. The row is always written
-// regardless of in.VisibleInApp — that flag only gates feed/bell
-// visibility, never row existence, since email/push delivery reads this
-// row's content via Get regardless of the in-app toggle.
+// Create is CreateIdempotent for callers that don't need to know whether the
+// row is new.
 func (s *PGStore) Create(ctx context.Context, in CreateInput) (*Notification, error) {
-	var actorUserIDArg any
-	if in.ActorUserID != "" {
-		actorUserIDArg = in.ActorUserID
-	}
-	var recipientUserIDArg any
-	if in.RecipientUserID != "" {
-		recipientUserIDArg = in.RecipientUserID
-	}
+	n, _, err := s.CreateIdempotent(ctx, in)
+	return n, err
+}
 
-	row := s.pool.QueryRow(ctx, `
-		INSERT INTO notifications
-			(tenant_id, recipient_user_id, recipient_email, actor_user_id, event_type, resource, resource_id, title, body, link, visible_in_app, status_link, status_resource)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-		RETURNING `+notificationColumns,
-		in.TenantID, recipientUserIDArg, in.RecipientEmail, actorUserIDArg, in.EventType, in.Resource, in.ResourceID, in.Title, in.Body, in.Link, in.VisibleInApp, in.StatusLink, in.StatusResource)
-
-	n, err := scanNotification(row)
+// CreateIdempotent implements Store. The notification row is always written
+// regardless of in.VisibleInApp — that flag only gates feed/bell visibility,
+// never row existence, since email/push delivery reads this row's content via
+// Get regardless of the in-app toggle.
+//
+// Everything is one transaction because a replay returns success without
+// writing anything: a notification committed without its queued email would
+// make every retry report success while the email is never sent.
+func (s *PGStore) CreateIdempotent(ctx context.Context, in CreateInput) (*Notification, bool, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("create notification: %w", err)
+		return nil, false, fmt.Errorf("begin create notification: %w", err)
 	}
-	return n, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	n, err := insertNotification(ctx, tx, in)
+	if errors.Is(err, pgx.ErrNoRows) {
+		existing, err := scanNotification(tx.QueryRow(ctx,
+			`SELECT `+notificationColumns+` FROM notifications WHERE tenant_id = $1 AND idempotency_key = $2`,
+			in.TenantID, in.IdempotencyKey))
+		if err != nil {
+			return nil, false, fmt.Errorf("load idempotent notification: %w", err)
+		}
+		return existing, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("create notification: %w", err)
+	}
+
+	if in.Attachment != nil {
+		if err := saveAttachmentTx(ctx, tx, n.ID, *in.Attachment); err != nil {
+			return nil, false, err
+		}
+	}
+	for _, q := range in.Deliveries {
+		if err := deliveries.EnqueueTx(ctx, tx, n.ID, n.TenantID, n.RecipientUserID, q); err != nil {
+			return nil, false, fmt.Errorf("queue %s for notification: %w", q.Channel, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("commit notification: %w", err)
+	}
+	return n, true, nil
+}
+
+// insertNotification inserts one row, or returns pgx.ErrNoRows when
+// in.IdempotencyKey is already taken. A concurrent insert of the same key waits
+// here until the first one commits or rolls back, so one key yields one row.
+func insertNotification(ctx context.Context, tx pgx.Tx, in CreateInput) (*Notification, error) {
+	return scanNotification(tx.QueryRow(ctx, `
+		INSERT INTO notifications
+			(tenant_id, recipient_user_id, recipient_email, actor_user_id, event_type, resource, resource_id, title, body, link, visible_in_app, status_link, status_resource, idempotency_key)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+		RETURNING `+notificationColumns,
+		in.TenantID, nullIfEmpty(in.RecipientUserID), in.RecipientEmail, nullIfEmpty(in.ActorUserID), in.EventType,
+		in.Resource, in.ResourceID, in.Title, in.Body, in.Link, in.VisibleInApp, in.StatusLink, in.StatusResource,
+		nullIfEmpty(in.IdempotencyKey)))
+}
+
+// nullIfEmpty stores an unset optional value as SQL NULL.
+func nullIfEmpty(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
 }
 
 // Get loads a single notification by id, scoped to tenant only — see the
@@ -253,6 +301,23 @@ func (s *PGStore) MarkAllRead(ctx context.Context, tenantID, recipientUserID str
 // NULL. A replace drops the files of the earlier save, so a retry never mixes
 // two sets.
 func (s *PGStore) SaveAttachment(ctx context.Context, notificationID string, a AttachmentInput) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin save of notification attachment %s: %w", notificationID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := saveAttachmentTx(ctx, tx, notificationID, a); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit notification attachment %s: %w", notificationID, err)
+	}
+	return nil
+}
+
+// saveAttachmentTx is SaveAttachment inside the caller's transaction.
+func saveAttachmentTx(ctx context.Context, tx pgx.Tx, notificationID string, a AttachmentInput) error {
 	content := a.Content
 	if content == nil {
 		content = []byte{}
@@ -261,12 +326,6 @@ func (s *PGStore) SaveAttachment(ctx context.Context, notificationID string, a A
 	if err != nil {
 		return fmt.Errorf("encode email options for notification %s: %w", notificationID, err)
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin save of notification attachment %s: %w", notificationID, err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO notification_attachments (notification_id, file_name, content_type, content, email_body_html, email_options)
@@ -294,9 +353,6 @@ func (s *PGStore) SaveAttachment(ctx context.Context, notificationID string, a A
 			notificationID, i, f.FileName, f.ContentType, fileContent); err != nil {
 			return fmt.Errorf("save file %d of notification %s: %w", i+2, notificationID, err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit notification attachment %s: %w", notificationID, err)
 	}
 	return nil
 }

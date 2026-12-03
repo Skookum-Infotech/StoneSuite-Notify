@@ -27,8 +27,8 @@ type fakeNotifications struct {
 	attachments map[string]notifications.AttachmentInput // keyed by notification id
 }
 
-func (f *fakeNotifications) Create(_ context.Context, _ notifications.CreateInput) (*notifications.Notification, error) {
-	return nil, nil
+func (f *fakeNotifications) CreateIdempotent(_ context.Context, _ notifications.CreateInput) (*notifications.Notification, bool, error) {
+	return nil, false, nil
 }
 func (f *fakeNotifications) Get(_ context.Context, _, id string) (*notifications.Notification, error) {
 	n, ok := f.byID[id]
@@ -49,9 +49,6 @@ func (f *fakeNotifications) UnreadCount(_ context.Context, _, _ string, _ []stri
 }
 func (f *fakeNotifications) MarkRead(_ context.Context, _, _, _ string) error { return nil }
 func (f *fakeNotifications) MarkAllRead(_ context.Context, _, _ string, _ []string) error {
-	return nil
-}
-func (f *fakeNotifications) SaveAttachment(_ context.Context, _ string, _ notifications.AttachmentInput) error {
 	return nil
 }
 func (f *fakeNotifications) GetAttachment(_ context.Context, _, id string) (*notifications.AttachmentInput, error) {
@@ -76,9 +73,6 @@ type fakeDeliveries struct {
 	retryResp      []byte
 }
 
-func (f *fakeDeliveries) Enqueue(_ context.Context, _, _, _, _, _ string) (*deliveries.Delivery, error) {
-	return nil, nil
-}
 func (f *fakeDeliveries) ClaimPending(_ context.Context, _ int) ([]deliveries.Delivery, error) {
 	return nil, nil
 }

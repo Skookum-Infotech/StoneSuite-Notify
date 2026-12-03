@@ -36,11 +36,37 @@ type fakeStore struct {
 	forceErr         error
 	notFoundErr      bool
 	savedAttachments map[string]notifications.AttachmentInput // keyed by notificationID
+	byIdempotencyKey map[string]*notifications.Notification   // keyed by tenantID+"|"+key
+	failFor          map[string]bool                          // recipient user ids whose create fails
+	deliveries       *fakeDeliveriesStore                     // receives the rows saved with a notification; set by newTestHandler
+}
+
+func (f *fakeStore) CreateIdempotent(ctx context.Context, in notifications.CreateInput) (*notifications.Notification, bool, error) {
+	if in.IdempotencyKey == "" {
+		n, err := f.Create(ctx, in)
+		return n, err == nil, err
+	}
+	k := in.TenantID + "|" + in.IdempotencyKey
+	if existing, ok := f.byIdempotencyKey[k]; ok {
+		return existing, false, nil
+	}
+	n, err := f.Create(ctx, in)
+	if err != nil {
+		return nil, false, err
+	}
+	if f.byIdempotencyKey == nil {
+		f.byIdempotencyKey = map[string]*notifications.Notification{}
+	}
+	f.byIdempotencyKey[k] = n
+	return n, true, nil
 }
 
 func (f *fakeStore) Create(_ context.Context, in notifications.CreateInput) (*notifications.Notification, error) {
 	if f.forceErr != nil {
 		return nil, f.forceErr
+	}
+	if f.failFor[in.RecipientUserID] {
+		return nil, errors.New("create failed")
 	}
 	f.inputs = append(f.inputs, in)
 	f.nextID++
@@ -60,6 +86,17 @@ func (f *fakeStore) Create(_ context.Context, in notifications.CreateInput) (*no
 		CreatedAt:       time.Now(),
 	}
 	f.rows = append(f.rows, n)
+	if in.Attachment != nil {
+		if f.savedAttachments == nil {
+			f.savedAttachments = map[string]notifications.AttachmentInput{}
+		}
+		f.savedAttachments[n.ID] = *in.Attachment
+	}
+	if f.deliveries != nil {
+		for _, q := range in.Deliveries {
+			f.deliveries.add(n, q)
+		}
+	}
 	return &n, nil
 }
 
@@ -175,13 +212,6 @@ func (f *fakeStore) MarkAllRead(_ context.Context, tenantID, recipientUserID str
 	return nil
 }
 
-func (f *fakeStore) SaveAttachment(_ context.Context, notificationID string, a notifications.AttachmentInput) error {
-	if f.savedAttachments == nil {
-		f.savedAttachments = map[string]notifications.AttachmentInput{}
-	}
-	f.savedAttachments[notificationID] = a
-	return nil
-}
 func (f *fakeStore) GetAttachment(_ context.Context, _, _ string) (*notifications.AttachmentInput, error) {
 	return nil, nil
 }
@@ -266,6 +296,9 @@ func (f *fakeRecorder) find(action string) (audit.Entry, bool) {
 // newTestHandler builds a Handler with a throwaway audit recorder, for the
 // tests that don't assert on the audit trail.
 func newTestHandler(store notifications.Store, prefStore preferences.Store, deliveryStore deliveries.Store, cfg config.Config) *Handler {
+	if fs, ok := store.(*fakeStore); ok {
+		fs.deliveries, _ = deliveryStore.(*fakeDeliveriesStore)
+	}
 	return NewHandler(store, prefStore, deliveryStore, &fakeRecorder{}, cfg)
 }
 
@@ -275,13 +308,11 @@ type fakeDeliveriesStore struct {
 	rows []deliveries.Delivery
 }
 
-func (f *fakeDeliveriesStore) Enqueue(_ context.Context, notificationID, tenantID, recipientUserID, channel, status string) (*deliveries.Delivery, error) {
-	d := deliveries.Delivery{
-		ID: itoa(len(f.rows) + 1), NotificationID: notificationID, TenantID: tenantID,
-		RecipientUserID: recipientUserID, Channel: channel, Status: status, MaxAttempts: deliveries.MaxAttempts,
-	}
-	f.rows = append(f.rows, d)
-	return &d, nil
+func (f *fakeDeliveriesStore) add(n notifications.Notification, q deliveries.Queued) {
+	f.rows = append(f.rows, deliveries.Delivery{
+		ID: itoa(len(f.rows) + 1), NotificationID: n.ID, TenantID: n.TenantID,
+		RecipientUserID: n.RecipientUserID, Channel: q.Channel, Status: q.Status, MaxAttempts: deliveries.MaxAttempts,
+	})
 }
 
 func (f *fakeDeliveriesStore) ClaimPending(_ context.Context, _ int) ([]deliveries.Delivery, error) {
@@ -292,7 +323,9 @@ func (f *fakeDeliveriesStore) ClaimDue(_ context.Context, _ int, _ time.Duration
 	return nil, nil
 }
 
-func (f *fakeDeliveriesStore) MarkSent(_ context.Context, _ string, _ []byte, _ string) error { return nil }
+func (f *fakeDeliveriesStore) MarkSent(_ context.Context, _ string, _ []byte, _ string) error {
+	return nil
+}
 
 func (f *fakeDeliveriesStore) MarkSkipped(_ context.Context, _ string, _ []byte) error { return nil }
 
@@ -1517,5 +1550,173 @@ func TestCreate_RecordsAuditEntryPerNotification(t *testing.T) {
 		if entry.ActorUserID != "actor-1" {
 			t.Errorf("ActorUserID = %q, want actor-1 (the user whose action raised the event)", entry.ActorUserID)
 		}
+	}
+}
+
+func TestCreate_IdempotencyKeyReplayReturnsSameIDsAndEnqueuesOnce(t *testing.T) {
+	store := &fakeStore{}
+	deliv := &fakeDeliveriesStore{}
+	h := newTestHandler(store, newFakePreferencesStore(), deliv, config.Config{})
+
+	body, _ := json.Marshal(createNotificationRequest{
+		TenantID: "t1",
+		Recipients: []recipientTarget{
+			{UserID: "u1", Email: "U1@example.com"},
+			{UserID: "u2", Email: "u2@example.com"},
+		},
+		EventType:      "automation.reminder",
+		Resource:       "invoice",
+		ResourceID:     "inv-1",
+		Title:          "Invoice due",
+		IdempotencyKey: "rule:invoice:42:2026-10-20:0",
+	})
+	post := func() []string {
+		req := httptest.NewRequest(http.MethodPost, "/api/notifications/internal", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.Create(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201 (body: %s)", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Data struct {
+				Notifications []notifications.Notification `json:"notifications"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		var ids []string
+		for _, n := range resp.Data.Notifications {
+			ids = append(ids, n.ID)
+		}
+		return ids
+	}
+
+	first := post()
+	enqueuedAfterFirst := len(deliv.rows)
+	if len(first) != 2 || enqueuedAfterFirst == 0 {
+		t.Fatalf("first: ids=%v enqueued=%d", first, enqueuedAfterFirst)
+	}
+	second := post()
+	if len(second) != 2 || second[0] != first[0] || second[1] != first[1] {
+		t.Fatalf("replay ids = %v, want %v", second, first)
+	}
+	if len(store.rows) != 2 {
+		t.Fatalf("store rows = %d, want 2", len(store.rows))
+	}
+	if len(deliv.rows) != enqueuedAfterFirst {
+		t.Fatalf("deliveries = %d after replay, want %d (no re-enqueue)", len(deliv.rows), enqueuedAfterFirst)
+	}
+}
+
+func TestCreate_InvalidIdempotencyKeyReturns400AndCreatesNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"oversized", strings.Repeat("k", maxIdempotencyKeyBytes+1)},
+		{"control character", "rule:inv\x00oice"},
+		{"newline", "rule:\ninvoice"},
+		{"del", "rule:\x7finvoice"},
+		{"composed key over column width", strings.Repeat("k", maxIdempotencyKeyBytes)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{}
+			deliv := &fakeDeliveriesStore{}
+			h := newTestHandler(store, newFakePreferencesStore(), deliv, config.Config{})
+
+			email := "u1@example.com"
+			if tc.name == "composed key over column width" {
+				email = strings.Repeat("a", 100) + "@example.com"
+			}
+			body, _ := json.Marshal(createNotificationRequest{
+				TenantID:       "t1",
+				Recipients:     []recipientTarget{{UserID: "00000000-0000-4000-8000-000000000002", Email: email}},
+				EventType:      "automation.reminder",
+				Resource:       "invoice",
+				ResourceID:     "inv-1",
+				Title:          "Invoice due",
+				IdempotencyKey: tc.key,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/notifications/internal", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			h.Create(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if len(store.rows) != 0 || len(deliv.rows) != 0 {
+				t.Fatalf("rows=%d deliveries=%d, want nothing created", len(store.rows), len(deliv.rows))
+			}
+		})
+	}
+}
+
+func TestCreate_MaxLengthIdempotencyKeyAccepted(t *testing.T) {
+	store := &fakeStore{}
+	h := newTestHandler(store, newFakePreferencesStore(), &fakeDeliveriesStore{}, config.Config{})
+	body, _ := json.Marshal(createNotificationRequest{
+		TenantID:       "t1",
+		Recipients:     []recipientTarget{{UserID: "00000000-0000-4000-8000-000000000002", Email: "u1@example.com"}},
+		EventType:      "automation.reminder",
+		Resource:       "invoice",
+		ResourceID:     "inv-1",
+		Title:          "Invoice due",
+		IdempotencyKey: strings.Repeat("k", maxIdempotencyKeyBytes),
+	})
+	rec := httptest.NewRecorder()
+	h.Create(rec, httptest.NewRequest(http.MethodPost, "/api/notifications/internal", bytes.NewReader(body)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body: %s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreate_PartialFailure(t *testing.T) {
+	cases := []struct {
+		name     string
+		key      string
+		wantCode int
+	}{
+		{"with a key the request fails so the caller retries", "send-1", http.StatusInternalServerError},
+		{"without a key a retry would duplicate, so it succeeds", "", http.StatusCreated},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{failFor: map[string]bool{"u2": true}}
+			deliv := &fakeDeliveriesStore{}
+			h := newTestHandler(store, newFakePreferencesStore(), deliv, config.Config{})
+			body, _ := json.Marshal(createNotificationRequest{
+				TenantID:   "t1",
+				Recipients: []recipientTarget{{UserID: "u1", Email: "u1@example.com"}, {UserID: "u2", Email: "u2@example.com"}},
+				EventType:  "quote.sent", Resource: "quote", ResourceID: "q-1", Title: "Quote sent",
+				Channels: []string{"email"}, IdempotencyKey: tc.key,
+			})
+			post := func() int {
+				rec := httptest.NewRecorder()
+				h.Create(rec, httptest.NewRequest(http.MethodPost, "/api/notifications/internal", bytes.NewReader(body)))
+				return rec.Code
+			}
+			if code := post(); code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", code, tc.wantCode)
+			}
+			if tc.key == "" {
+				return
+			}
+
+			store.failFor = nil
+			if code := post(); code != http.StatusCreated {
+				t.Fatalf("retry status = %d, want 201", code)
+			}
+			emails := map[string]int{}
+			for _, d := range deliv.rows {
+				if d.Channel == deliveries.ChannelEmail {
+					emails[d.RecipientUserID]++
+				}
+			}
+			if emails["u1"] != 1 || emails["u2"] != 1 {
+				t.Fatalf("queued emails = %v, want exactly one each", emails)
+			}
+		})
 	}
 }
