@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"stonesuite-notify/database"
+	"stonesuite-notify/deliveries"
 	"stonesuite-notify/notifications"
 )
 
@@ -148,5 +149,82 @@ func TestCreateIdempotent_ConcurrentSameKeyYieldsOneRow(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Fatalf("rows = %d, want 1", rows)
+	}
+}
+
+// emailInput is a create with an attachment and one queued email.
+func emailInput(key string) notifications.CreateInput {
+	in := idempotentInput(key)
+	in.StatusLink, in.StatusResource = "/invoices/42", "invoice"
+	in.Attachment = &notifications.AttachmentInput{FileName: "INV-42.pdf", ContentType: "application/pdf", Content: []byte("%PDF")}
+	in.Deliveries = []deliveries.Queued{{Channel: deliveries.ChannelEmail, Status: deliveries.StatusPending}}
+	return in
+}
+
+func countRows(t *testing.T, pool *pgxpool.Pool) (notifs, attachments, queued int) {
+	t.Helper()
+	err := pool.QueryRow(context.Background(), `
+		SELECT (SELECT COUNT(*) FROM notifications WHERE tenant_id = $1),
+		       (SELECT COUNT(*) FROM notification_attachments a JOIN notifications n ON n.id = a.notification_id WHERE n.tenant_id = $1),
+		       (SELECT COUNT(*) FROM notification_deliveries WHERE tenant_id = $1)`, testTenantID).Scan(&notifs, &attachments, &queued)
+	if err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	return notifs, attachments, queued
+}
+
+func TestCreateIdempotent_ReplayQueuesOneEmail(t *testing.T) {
+	ctx := context.Background()
+	store, pool := newTestStore(t)
+	for i := 0; i < 2; i++ {
+		if _, _, err := store.CreateIdempotent(ctx, emailInput("one-email")); err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	if n, a, d := countRows(t, pool); n != 1 || a != 1 || d != 1 {
+		t.Fatalf("notifications=%d attachments=%d deliveries=%d, want 1 of each", n, a, d)
+	}
+
+	var link, resource string
+	if err := pool.QueryRow(ctx, `SELECT status_link, status_resource FROM notifications WHERE tenant_id = $1`, testTenantID).Scan(&link, &resource); err != nil {
+		t.Fatalf("read status columns: %v", err)
+	}
+	if link != "/invoices/42" || resource != "invoice" {
+		t.Fatalf("status_link=%q status_resource=%q, want them saved with a key set", link, resource)
+	}
+}
+
+// A failure after the notification row is written must leave nothing behind, or
+// the retry would find the row and report success with no email queued.
+func TestCreateIdempotent_FailurePartwaySavesNothingAndRetrySends(t *testing.T) {
+	const invalidChannel = "a-channel-name-longer-than-its-column-allows"
+	for name, breakIt := range map[string]func(*notifications.CreateInput){
+		"attachment": func(in *notifications.CreateInput) {
+			in.Attachment = &notifications.AttachmentInput{EmailBodyHTML: "bad\x00byte"}
+		},
+		"delivery": func(in *notifications.CreateInput) {
+			in.Deliveries = append(in.Deliveries, deliveries.Queued{Channel: invalidChannel})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store, pool := newTestStore(t)
+			broken := emailInput("partway")
+			breakIt(&broken)
+			if _, _, err := store.CreateIdempotent(ctx, broken); err == nil {
+				t.Fatal("want an error")
+			}
+			if n, a, d := countRows(t, pool); n != 0 || a != 0 || d != 0 {
+				t.Fatalf("notifications=%d attachments=%d deliveries=%d, want nothing saved", n, a, d)
+			}
+
+			_, created, err := store.CreateIdempotent(ctx, emailInput("partway"))
+			if err != nil || !created {
+				t.Fatalf("retry: created=%v err=%v", created, err)
+			}
+			if n, a, d := countRows(t, pool); n != 1 || a != 1 || d != 1 {
+				t.Fatalf("after retry: notifications=%d attachments=%d deliveries=%d, want 1 of each", n, a, d)
+			}
+		})
 	}
 }

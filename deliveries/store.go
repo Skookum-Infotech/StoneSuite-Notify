@@ -11,10 +11,11 @@ import (
 )
 
 // Store is the persistence boundary for notification_deliveries. Both the
-// controllers package (enqueue) and the workers package (claim + mark)
+// controllers package (read the log) and the workers package (claim + mark)
 // depend on this interface, not *PGStore, so both are testable with fakes.
+// New rows are written by notifications.Store, in the same transaction as the
+// notification they belong to (see EnqueueTx).
 type Store interface {
-	Enqueue(ctx context.Context, notificationID, tenantID, recipientUserID, channel, status string) (*Delivery, error)
 	// ClaimPending atomically claims up to batchSize rows with
 	// status='pending', flipping them to 'processing' in the same
 	// statement (FOR UPDATE SKIP LOCKED) so concurrent workers never
@@ -89,14 +90,30 @@ func scanDelivery(row pgx.Row) (*Delivery, error) {
 	return &d, nil
 }
 
-// Enqueue inserts one delivery row.
+// rowQuerier is the part of a pool or transaction that insertDelivery needs.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// Enqueue inserts one delivery row on its own.
 func (s *PGStore) Enqueue(ctx context.Context, notificationID, tenantID, recipientUserID, channel, status string) (*Delivery, error) {
+	return insertDelivery(ctx, s.pool, notificationID, tenantID, recipientUserID, channel, status)
+}
+
+// EnqueueTx inserts one delivery row inside the caller's transaction, so it
+// exists only if the notification it belongs to does.
+func EnqueueTx(ctx context.Context, tx pgx.Tx, notificationID, tenantID, recipientUserID string, q Queued) error {
+	_, err := insertDelivery(ctx, tx, notificationID, tenantID, recipientUserID, q.Channel, q.Status)
+	return err
+}
+
+func insertDelivery(ctx context.Context, db rowQuerier, notificationID, tenantID, recipientUserID, channel, status string) (*Delivery, error) {
 	var recipientUserIDArg any
 	if recipientUserID != "" {
 		recipientUserIDArg = recipientUserID
 	}
 
-	row := s.pool.QueryRow(ctx, `
+	row := db.QueryRow(ctx, `
 		INSERT INTO notification_deliveries (notification_id, tenant_id, recipient_user_id, channel, status)
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING `+deliveryColumns,

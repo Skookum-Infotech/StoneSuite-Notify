@@ -2,7 +2,6 @@
 package controllers
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -498,6 +497,10 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 
 	created := make([]*notifications.Notification, 0, len(planned))
 	for _, p := range planned {
+		if wantsEmail && p.prefs.EmailEnabled {
+			p.input.Attachment = attachment
+		}
+		p.input.Deliveries = h.plannedDeliveries(p.prefs, wantsEmail)
 		n, isNew, err := h.Store.CreateIdempotent(r.Context(), p.input)
 		if err != nil {
 			log.Printf("notifications: create for recipient %s: %v", p.input.RecipientUserID, err)
@@ -507,12 +510,6 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		if !isNew {
 			continue // replay: attachment, deliveries and audit came from the original request
 		}
-		if attachment != nil && wantsEmail && p.prefs.EmailEnabled {
-			if err := h.Store.SaveAttachment(r.Context(), n.ID, *attachment); err != nil {
-				log.Printf("notifications: save attachment for %s: %v", n.ID, err)
-			}
-		}
-		h.enqueueDeliveries(r.Context(), *n, p.prefs, wantsEmail)
 
 		// One entry per notification, not per request, so the trail can
 		// answer "was this user ever notified about resource X" directly.
@@ -540,7 +537,10 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		}))
 	}
 
-	if len(created) == 0 {
+	// With an idempotency key, one failed recipient fails the request: the
+	// caller's retry reaches only the recipients that were missed. Without a key
+	// a retry would email everyone again, so a partial success stays a success.
+	if len(created) == 0 || (req.IdempotencyKey != "" && len(created) < len(planned)) {
 		fail(w, http.StatusInternalServerError, "Failed to create notification.")
 		return
 	}
@@ -737,32 +737,23 @@ func allExternalRecipients(recipients []recipientTarget) bool {
 	return true
 }
 
-// enqueueDeliveries writes the queue/log rows for one already-persisted
-// notification. in_app is recorded already-terminal (sent or skipped)
-// since the notifications row's existence/visibility is itself the
-// delivery; email and push are left pending for the workers package's
-// QueueConsumer to pick up. Failures here are logged, never surfaced — the
-// in-app row is already the source of truth.
-func (h *Handler) enqueueDeliveries(ctx context.Context, n notifications.Notification, prefs preferences.Preferences, wantsEmail bool) {
+// plannedDeliveries lists the queue/log rows to save with one notification.
+// in_app is recorded already-terminal (sent or skipped) since the
+// notifications row's existence/visibility is itself the delivery; email and
+// push are left pending for the workers package's QueueConsumer to pick up.
+func (h *Handler) plannedDeliveries(prefs preferences.Preferences, wantsEmail bool) []deliveries.Queued {
 	inAppStatus := deliveries.StatusSkipped
 	if prefs.InAppEnabled {
 		inAppStatus = deliveries.StatusSent
 	}
-	if _, err := h.DeliveryStore.Enqueue(ctx, n.ID, n.TenantID, n.RecipientUserID, deliveries.ChannelInApp, inAppStatus); err != nil {
-		log.Printf("notifications: enqueue in_app delivery log for %s: %v", n.ID, err)
-	}
-
+	queue := []deliveries.Queued{{Channel: deliveries.ChannelInApp, Status: inAppStatus}}
 	if wantsEmail && prefs.EmailEnabled {
-		if _, err := h.DeliveryStore.Enqueue(ctx, n.ID, n.TenantID, n.RecipientUserID, deliveries.ChannelEmail, deliveries.StatusPending); err != nil {
-			log.Printf("notifications: enqueue email delivery for %s: %v", n.ID, err)
-		}
+		queue = append(queue, deliveries.Queued{Channel: deliveries.ChannelEmail, Status: deliveries.StatusPending})
 	}
-
 	if prefs.PushEnabled && h.Config.PushConfigured() {
-		if _, err := h.DeliveryStore.Enqueue(ctx, n.ID, n.TenantID, n.RecipientUserID, deliveries.ChannelPush, deliveries.StatusPending); err != nil {
-			log.Printf("notifications: enqueue push delivery for %s: %v", n.ID, err)
-		}
+		queue = append(queue, deliveries.Queued{Channel: deliveries.ChannelPush, Status: deliveries.StatusPending})
 	}
+	return queue
 }
 
 func writeJSON(w http.ResponseWriter, status int, body models.APIResponse) {

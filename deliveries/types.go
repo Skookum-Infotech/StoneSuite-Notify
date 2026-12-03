@@ -56,6 +56,13 @@ type Delivery struct {
 	// send-queue state.
 	ProviderStatus   string     `json:"providerStatus,omitempty"`
 	ProviderStatusAt *time.Time `json:"providerStatusAt,omitempty"`
-	CreatedAt        time.Time       `json:"createdAt"`
-	UpdatedAt        time.Time       `json:"updatedAt"`
+	CreatedAt        time.Time  `json:"createdAt"`
+	UpdatedAt        time.Time  `json:"updatedAt"`
+}
+
+// Queued is one delivery to write together with a new notification: the
+// channel and the state it starts in.
+type Queued struct {
+	Channel string
+	Status  string
 }
